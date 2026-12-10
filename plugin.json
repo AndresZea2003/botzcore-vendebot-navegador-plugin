@@ -1,0 +1,7 @@
+{
+	"id": "navegador",
+	"name": "Navegador",
+	"description": "Un navegador propio de cada negocio, en tu equipo: lo ves y lo manejas desde Vendebot.",
+	"version": "0.2.0",
+	"apps": ["vendebot"]
+}

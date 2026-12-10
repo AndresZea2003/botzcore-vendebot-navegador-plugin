@@ -1,0 +1,75 @@
+# Publishes the plugin: on a tag v<version>, builds its program for every system botzcore's engine runs on (where it
+# has one, engine/), packs it as botzcore reads it (`botzcore plugin pack`) and leaves it in that tag's release. Its
+# link is this repository's: what reads it, reads its latest release.
+#
+# The one of botzcore's CLI (botzcore-cloudflare-plugin has the same), with one step more: its part for the page is
+# written with Svelte, which Vite builds before it is packed (`bun run build`).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  engine:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # Against musl, with nothing of the system it was built on: it runs on any Linux, WSL too.
+          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl, ext: '' }
+          - { name: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin, ext: '' }
+          - { name: darwin-x64, os: macos-latest, target: x86_64-apple-darwin, ext: '' }
+          - { name: win32-x64, os: windows-latest, target: x86_64-pc-windows-msvc, ext: '.exe' }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        if: hashFiles('engine/Cargo.toml') != ''
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: musl
+        if: hashFiles('engine/Cargo.toml') != '' && contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        if: hashFiles('engine/Cargo.toml') != ''
+        run: |
+          cargo build --release --manifest-path engine/Cargo.toml --target ${{ matrix.target }}
+          mkdir -p engines
+          cp engine/target/${{ matrix.target }}/release/engine${{ matrix.ext }} engines/engine-${{ matrix.name }}
+      # Signed by nobody, which is what a Mac asks of a program before it runs it at all.
+      - name: Sign for no one
+        if: hashFiles('engine/Cargo.toml') != '' && runner.os == 'macOS'
+        run: codesign --force --sign - engines/engine-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.name }}
+          path: engines/*
+          if-no-files-found: ignore
+
+  release:
+    needs: engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - uses: actions/download-artifact@v4
+        with:
+          path: engines
+          merge-multiple: true
+      - name: Pack
+        run: |
+          version="$(jq -r .version plugin.json)"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "El tag $GITHUB_REF_NAME no es la versión de plugin.json ($version)."; exit 1; }
+          bun run build
+          bunx botzcore plugin pack --engines engines
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes ""

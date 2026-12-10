@@ -1,0 +1,261 @@
+@import 'tailwindcss';
+
+/*
+ * El aspecto de botzcore (@botzcore/ui), el mismo de Vendebot: sus colores, con su tema claro u oscuro, que la página
+ * hereda a esta sombra. Las piezas de abajo (tarjeta, botón, campo, etiqueta) son las del plugin, copiadas: un
+ * plugin lleva lo suyo, y no depende de la hoja de quien lo enseña.
+ */
+@import '@botzcore/ui/look.css';
+
+/* El borde de quien tiene el control (Page.svelte): por dónde va su luz, y cuánto de él se ha dibujado. */
+@property --nvg-turn {
+	syntax: '<angle>';
+	inherits: false;
+	initial-value: 0turn;
+}
+
+@property --nvg-drawn {
+	syntax: '<number>';
+	inherits: false;
+	initial-value: 1;
+}
+
+/* Lo que es solo de Vendebot: el acento de lo que vende y el de las alertas, sacados de los de botzcore. */
+@theme inline {
+	--color-accent: var(--color-good);
+	--color-accent-soft: color-mix(in oklab, var(--color-good) 13%, transparent);
+	--color-warn: var(--color-warning);
+	--color-warn-soft: color-mix(in oklab, var(--color-warning) 14%, transparent);
+}
+
+/*
+ * El tamaño base de Vendebot es 14px (el `rem` de botzcore es 16px): src/ui.ts reescribe cada `rem` de esta hoja
+ * como `--vb-rem`, para que se vea con las medidas con que se diseñó.
+ */
+.navegador {
+	--vb-rem: 14px;
+
+	/* El papel: una pieza apoyada en la superficie, con su canto iluminado arriba y su sombra corta. */
+	--paper:
+		inset 0 0 0 1px var(--color-line),
+		inset 0 1px 0 var(--sheen),
+		0 1px 2px rgb(0 0 0 / 0.04),
+		0 8px 24px -16px rgb(0 0 0 / 0.25);
+	--paper-raised:
+		inset 0 0 0 1px var(--color-line-strong),
+		inset 0 1px 0 var(--sheen),
+		0 2px 4px rgb(0 0 0 / 0.08),
+		0 14px 28px -12px rgb(0 0 0 / 0.4);
+	--pressed:
+		inset 0 0 0 1px var(--color-line),
+		inset 0 1px 2px rgb(0 0 0 / 0.08);
+
+	/* El símbolo hundido en la superficie. */
+	--mark-color: light-dark(#1f1f23, #000);
+	--mark-opacity: calc(0.075 + 0.225 * var(--dark, 0));
+	--mark-edge: light-dark(rgb(255 255 255 / 0.75), rgb(255 255 255 / 0.09));
+
+	color: var(--color-ink);
+	font-size: 1rem;
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+}
+
+@layer components {
+	.card {
+		background: var(--surface);
+		border-radius: var(--radius);
+		box-shadow: var(--paper);
+	}
+
+	.cutout {
+		border-radius: var(--radius);
+		border: 1.5px dashed var(--color-line-strong);
+		background: color-mix(in oklab, var(--color-ink) 2.5%, transparent);
+	}
+
+	.btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		height: 2rem;
+		padding-inline: 0.75rem;
+		border-radius: var(--round-md);
+		background: var(--color-card);
+		box-shadow:
+			inset 0 0 0 1px var(--color-line),
+			inset 0 1px 0 var(--sheen),
+			0 1px 2px rgb(0 0 0 / 0.06);
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+		transition:
+			box-shadow 160ms var(--ease-fluid),
+			transform 160ms var(--ease-fluid),
+			background-color 160ms var(--ease-fluid);
+
+		&:hover {
+			box-shadow:
+				inset 0 0 0 1px var(--color-line-strong),
+				inset 0 1px 0 var(--sheen),
+				0 2px 6px -1px rgb(0 0 0 / 0.12);
+		}
+
+		&:active {
+			transform: translateY(0.5px);
+			box-shadow: var(--pressed);
+		}
+	}
+
+	.btn-primary {
+		background: var(--color-ink);
+		color: var(--color-card);
+		box-shadow:
+			inset 0 1px 0 rgb(255 255 255 / 0.18),
+			0 1px 2px rgb(0 0 0 / 0.2),
+			0 6px 14px -8px rgb(0 0 0 / 0.5);
+
+		&:hover {
+			background: color-mix(in oklab, var(--color-ink) 88%, var(--color-card));
+			box-shadow:
+				inset 0 1px 0 rgb(255 255 255 / 0.18),
+				0 2px 4px rgb(0 0 0 / 0.2),
+				0 10px 18px -8px rgb(0 0 0 / 0.5);
+		}
+	}
+
+	/* Para lo que no se deshace. */
+	.btn-danger {
+		background: var(--color-problem);
+		color: #fff;
+
+		&:hover {
+			background: color-mix(in oklab, var(--color-problem) 88%, black);
+		}
+	}
+
+	.btn-ghost {
+		background: transparent;
+		box-shadow: none;
+
+		&:hover {
+			background: color-mix(in oklab, var(--color-ink) 5%, transparent);
+			box-shadow: none;
+		}
+	}
+
+	.icon-btn {
+		display: inline-grid;
+		place-items: center;
+		width: 2rem;
+		height: 2rem;
+		border-radius: var(--round-md);
+		color: var(--color-muted);
+		cursor: pointer;
+		transition:
+			background-color 160ms var(--ease-fluid),
+			color 160ms var(--ease-fluid);
+
+		&:hover {
+			background: color-mix(in oklab, var(--color-ink) 6%, transparent);
+			color: var(--color-ink);
+		}
+	}
+
+	.chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+		height: 1.375rem;
+		padding-inline: 0.5rem;
+		border-radius: 999px;
+		font-size: 0.75rem;
+		font-weight: 500;
+		background: var(--color-line);
+		color: var(--color-muted);
+	}
+
+	.chip-ok {
+		background: var(--color-accent-soft);
+		color: var(--color-accent);
+	}
+
+	.chip-warn {
+		background: var(--color-warn-soft);
+		color: var(--color-warn);
+	}
+
+	.field {
+		height: 2rem;
+		padding-inline: 0.625rem;
+		border-radius: var(--round-md);
+		background: color-mix(in oklab, var(--color-ink) 4%, transparent);
+		box-shadow: var(--pressed);
+		outline: none;
+		transition:
+			box-shadow 160ms var(--ease-fluid),
+			background-color 160ms var(--ease-fluid);
+
+		&::placeholder {
+			color: var(--color-muted);
+		}
+
+		&:focus {
+			background: var(--color-card);
+			box-shadow:
+				inset 0 0 0 1px var(--color-line-strong),
+				inset 0 1px 2px rgb(0 0 0 / 0.08);
+		}
+	}
+
+	.track {
+		overflow: hidden;
+		border-radius: 999px;
+		background: color-mix(in oklab, var(--color-ink) 7%, transparent);
+		box-shadow: inset 0 1px 1px rgb(0 0 0 / 0.08);
+	}
+}
+
+/* Un interruptor: una casilla, dicha como tal (role="switch"), con su botón que salta de un lado al otro. */
+.toggle {
+	appearance: none;
+	position: relative;
+	flex: none;
+	width: 2.25rem;
+	height: 1.25rem;
+	border-radius: 999px;
+	background: color-mix(in oklab, var(--color-ink) 16%, transparent);
+	cursor: pointer;
+	transition: background-color 200ms var(--ease-fluid);
+
+	&::before {
+		content: '';
+		position: absolute;
+		top: 0.125rem;
+		left: 0.125rem;
+		width: 1rem;
+		height: 1rem;
+		border-radius: 50%;
+		background: var(--color-card);
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+		transition: translate 320ms var(--ease-spring);
+	}
+
+	&:checked {
+		background: var(--color-good);
+	}
+
+	&:checked::before {
+		translate: 1rem 0;
+	}
+
+	&:focus-visible {
+		outline: 2px solid var(--color-ink);
+		outline-offset: 2px;
+	}
+
+	&:disabled {
+		opacity: 0.5;
+		cursor: progress;
+	}
+}

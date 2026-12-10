@@ -1,0 +1,33 @@
+[package]
+name = "navegador"
+version = "0.1.0"
+edition = "2024"
+description = "El programa del plugin Navegador: maneja el Chrome o Edge de la máquina, por lo que le dice su página."
+
+# Su biblioteca es todo el programa; el binario, como botzcore lo busca al empaquetar un plugin (`engine`), solo la
+# arranca. El plugin WhatsApp trae esta misma biblioteca para el suyo.
+[lib]
+name = "navegador"
+path = "src/lib.rs"
+
+[[bin]]
+name = "engine"
+path = "src/main.rs"
+
+[dependencies]
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "io-util", "io-std"] }
+tokio-tungstenite = "0.30"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
