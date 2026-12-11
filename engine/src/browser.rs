@@ -167,8 +167,36 @@ async fn free(folder: &Path) -> bool {
     true
 }
 
-/// En Windows no queda ninguno suelto: mueren con este programa (lib.rs, `bound`).
-#[cfg(not(unix))]
+/// En Windows mueren con este programa (lib.rs, `bound`), pero no siempre: donde el sistema no deja atarlos, queda
+/// alguno suelto. Quien tiene la carpeta tomada se busca por la orden con que se abrió, que la nombra, y se cierra.
+#[cfg(windows)]
+async fn free(folder: &Path) -> bool {
+    if !in_use(folder) {
+        return false;
+    }
+    eprintln!("navegador: un navegador de antes tenía tomada la carpeta {}, y se cierra", folder.display());
+    // La carpeta se le dice aparte de la orden, para que nada de su nombre se lea como parte de ella.
+    let script = "$f = $env:NAVEGADOR_CARPETA.Replace('/', '\\').ToLower(); Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--user-data-dir') -and $_.CommandLine.Replace('/', '\\').ToLower().Contains($f) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("NAVEGADOR_CARPETA", folder.display().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()
+        .await;
+    // Hasta que la suelta de verdad.
+    for _ in 0..40 {
+        if !in_use(folder) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn free(_folder: &Path) -> bool {
     false
 }

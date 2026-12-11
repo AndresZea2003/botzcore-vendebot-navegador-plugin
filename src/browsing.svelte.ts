@@ -163,8 +163,10 @@ class Browsing {
 	 */
 	watch(kit: PluginKit, bot?: string): () => void {
 		const turn = ++this.#turn;
-		// Otro navegador que el que se miraba: nada de aquel se queda a la vista.
-		if (kit !== this.#kit || bot !== this.#bot) {
+		// Otro navegador que el que se miraba (el de otro bot, o el del negocio): nada de aquel se queda a la vista.
+		// Volver a la misma página no lo es, aunque Vendebot dé cada vez un kit nuevo: sigue siendo el de este negocio
+		// (cambiar de negocio carga la página entera de nuevo), abierto en su máquina, y se sigue viendo sin abrirlo otra vez.
+		if (!this.#kit || bot !== this.#bot) {
 			this.#profile = undefined;
 			this.tabs = [];
 			this.image = undefined;
@@ -175,7 +177,12 @@ class Browsing {
 			this.handled = false;
 			this.held = false;
 			this.#let = false;
+		} else if (this.standing !== 'open') {
+			// Lo que no llegó a abrirse antes se intenta ahora desde el principio, sin lo que entonces se dijo.
+			this.standing = 'opening';
 		}
+		// Lo que se ve al volver es lo último que se vio: la primera imagen que llegue lo pone al día.
+		this.#seen = 0;
 		this.#kit = kit;
 		this.#bot = bot;
 		this.owned = bot !== undefined;
@@ -236,6 +243,8 @@ class Browsing {
 		let since = 0;
 		/** Desde cuándo no hay equipo que conteste. */
 		let away = 0;
+		/** Estaba abierto y se cerró en su máquina: se abre de nuevo sin dejar de enseñar lo último que se vio. */
+		let reopen = false;
 		while (mine()) {
 			// Sin nadie delante no se pide nada: el navegador deja de dar imágenes por sí solo.
 			if (document.hidden) {
@@ -243,13 +252,17 @@ class Browsing {
 				continue;
 			}
 			try {
-				if (this.standing !== 'open') {
+				if (this.standing !== 'open' || reopen) {
 					// La máquina en que corre: esta, si tiene motor; si no, la primera que conteste.
 					const machine = machineOf(kit);
 					if (!machine) {
 						// La línea con su equipo se cae y vuelve sola: solo si tarda se dice que ninguno contesta.
 						away ||= Date.now();
-						if (Date.now() - away > 4000) this.standing = 'machineless';
+						if (Date.now() - away > 4000) {
+							reopen = false;
+							this.stalled = false;
+							this.standing = 'machineless';
+						}
 						await sleep(500);
 						continue;
 					}
@@ -258,22 +271,31 @@ class Browsing {
 					this.machine = machine.name;
 					this.local = machine.here;
 					this.#profile ??= await this.#profiled(kit);
+					// Quien lo intenta otra vez tras un fallo deja a la vista por qué falló, hasta que abra: sin esto, la
+					// página salta de «abriendo» al fallo y vuelta, cada pocos segundos. Y el que se abre de nuevo sigue
+					// enseñando lo último que se vio.
+					if (!reopen && this.standing !== 'opening' && this.standing !== 'wrong') this.standing = 'opening';
+					// Las dos cosas a la vez, que cada una es un viaje hasta su máquina: qué navegador hay, y abrirlo. El que
+					// se abre de nuevo vuelve a la página en que estaba.
+					const back = reopen ? this.tabs.find((tab) => tab.active)?.url : undefined;
+					const opened = this.#tell({ does: 'open', here: machine.here, ...(back && /^https?:/.test(back) && { url: back }) });
+					opened.catch(() => undefined);
 					const found = (await within(this.#told(kit, machine.id, { does: 'look' }), PATIENCE.look)) as { browser?: string | null; hands?: string | null } | null;
 					if (!mine()) return;
 					if (!found?.browser) {
+						reopen = false;
+						this.stalled = false;
 						this.standing = 'browserless';
 						await sleep(5000);
 						continue;
 					}
 					this.browser = found.browser;
 					this.#order = found.hands ?? undefined;
-					// Quien lo intenta otra vez tras un fallo deja a la vista por qué falló, hasta que abra: sin esto, la
-					// página salta de «abriendo» al fallo y vuelta, cada pocos segundos.
-					if (this.standing !== 'opening' && this.standing !== 'wrong') this.standing = 'opening';
-					this.#take(await within(this.#tell({ does: 'open', here: machine.here }), PATIENCE.open));
+					this.#take(await within(opened, PATIENCE.open));
 					this.#seen = 0;
 					if (!mine()) return;
 					failed = 0;
+					reopen = false;
 					this.trouble = '';
 					this.stalled = false;
 					this.standing = 'open';
@@ -287,10 +309,13 @@ class Browsing {
 				const said = await within(this.#tell({ does: 'frame', seen: this.#seen }), PATIENCE.frame);
 				if (!mine()) return;
 				failed = 0;
-				if (this.stalled) this.stalled = false;
+				if (this.stalled && !said.closed) this.stalled = false;
 				if (said.closed) {
-					// Se cerró solo, o con su programa: se vuelve a abrir, con sus sesiones.
-					this.standing = 'opening';
+					// Se cerró solo, o con su programa: se vuelve a abrir, con sus sesiones y en la página en que estaba.
+					// Mientras, se sigue viendo lo último, con el aviso de que se está en ello.
+					reopen = true;
+					since = Date.now();
+					this.stalled = true;
 					continue;
 				}
 				this.#take(said);
@@ -309,6 +334,7 @@ class Browsing {
 					}
 					failed = 1;
 				}
+				reopen = false;
 				this.stalled = false;
 				this.trouble = words(wrong);
 				this.standing = 'wrong';
