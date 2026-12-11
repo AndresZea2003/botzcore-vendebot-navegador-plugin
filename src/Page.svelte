@@ -245,6 +245,8 @@
 			</div>
 			<!-- Quien tiene el control, dicho en el color de su bot: un borde que se dibuja al tomarlo, y una luz que lo recorre. -->
 			{#if browsing.owned && browsing.held}<span class="ring" aria-hidden="true"><span class="ring-line"></span></span>{/if}
+			<!-- Su equipo dejó de contestar hace un momento: lo que se ve es lo último, mientras se insiste. -->
+			{#if browsing.stalled}<p class="stalled" role="status"><span class="spinner" aria-hidden="true"></span>Reconectando con {browsing.machine ?? 'tu equipo'}…</p>{/if}
 			</div>
 			{#if browsing.owned}
 				<div class="control" data-held={browsing.held} role="status">
@@ -271,6 +273,7 @@
 				{:else if browsing.standing === 'wrong'}
 					<p class="lead">El navegador no se abrió</p>
 					<p>{browsing.trouble}</p>
+					<p class="again">Se vuelve a intentar solo.</p>
 				{:else}
 					<span class="spinner" aria-hidden="true"></span>
 					<p>Abriendo el navegador{browsing.machine ? ` en ${browsing.machine}` : ''}…</p>
@@ -723,6 +726,34 @@
 	.lead {
 		color: var(--color-ink);
 		font-weight: 600;
+	}
+	.again {
+		margin-top: 0.375rem;
+		font-size: 0.857rem;
+	}
+	/* Sobre lo último que se vio, arriba y al centro: dice que se insiste, sin tapar la página. */
+	.stalled {
+		position: absolute;
+		top: 0.75rem;
+		left: 50%;
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.375rem 0.75rem;
+		border-radius: 999px;
+		background: var(--color-card);
+		color: var(--color-ink);
+		font-size: 0.857rem;
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.16), 0 4px 12px rgb(0 0 0 / 0.12);
+		transform: translateX(-50%);
+		pointer-events: none;
+		white-space: nowrap;
+	}
+	.stalled .spinner {
+		width: 0.857rem;
+		height: 0.857rem;
+		margin-bottom: 0;
+		border-width: 1.5px;
 	}
 
 	.spinner {

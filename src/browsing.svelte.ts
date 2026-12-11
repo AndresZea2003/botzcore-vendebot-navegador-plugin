@@ -78,6 +78,21 @@ export const isBusiness = (kept: string | undefined): kept is string => !!kept &
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const words = (wrong: unknown) => (wrong instanceof Error ? wrong.message : 'El navegador no contestó.');
 
+/** Cuánto se le espera a su equipo por cada cosa: abrirlo es arrancar un navegador entero; lo demás, un momento. */
+const PATIENCE = { look: 20_000, open: 75_000, frame: 20_000 };
+/** Cuánto se sigue enseñando lo último que se vio mientras su equipo no contesta, antes de decir que falló. */
+const GRACE = 15_000;
+/** Cuánto se espera antes de intentarlo otra vez, según cuántas veces seguidas falló: cada vez más. */
+const AGAIN = [2500, 4000, 6000, 10_000, 15_000];
+
+/** Lo que eso dé, si lo da a tiempo. Lo que no contesta a tiempo se da por no contestado, y no deja a nadie esperando. */
+export function within<T>(asked: Promise<T>, ms: number): Promise<T> {
+	return new Promise((done, failed) => {
+		const late = setTimeout(() => failed(new Error('Tu equipo tardó demasiado en contestar.')), ms);
+		asked.then(done, failed).finally(() => clearTimeout(late));
+	});
+}
+
 /**
  * Lo que un bot sabe de su navegador mientras su persona le deja manejarlo: con qué orden, y hasta dónde. La orden es
  * el propio programa del plugin en esa máquina (engine/src/hands.rs), con el perfil de ese bot.
@@ -96,6 +111,8 @@ export const taught = (order: string, profile: string): string[] => [
 class Browsing {
 	standing = $state<Standing>('opening');
 	trouble = $state('');
+	/** Abierto, pero su equipo dejó de contestar hace un momento: se sigue viendo lo último, mientras se insiste. */
+	stalled = $state(false);
 	tabs = $state<Tab[]>([]);
 	/** Lo último que no se dejó abrir, hasta que se va a otro sitio. */
 	note = $state<string>();
@@ -153,6 +170,7 @@ class Browsing {
 			this.image = undefined;
 			this.note = undefined;
 			this.standing = 'opening';
+			this.stalled = false;
 			this.allowed = false;
 			this.handled = false;
 			this.held = false;
@@ -213,6 +231,11 @@ class Browsing {
 	async #watching(turn: number) {
 		const kit = this.#kit!;
 		const mine = () => turn === this.#turn;
+		/** Cuántas veces seguidas falló, y desde cuándo no contesta uno que estaba abierto. */
+		let failed = 0;
+		let since = 0;
+		/** Desde cuándo no hay equipo que conteste. */
+		let away = 0;
 		while (mine()) {
 			// Sin nadie delante no se pide nada: el navegador deja de dar imágenes por sí solo.
 			if (document.hidden) {
@@ -224,15 +247,18 @@ class Browsing {
 					// La máquina en que corre: esta, si tiene motor; si no, la primera que conteste.
 					const machine = machineOf(kit);
 					if (!machine) {
-						this.standing = 'machineless';
-						await sleep(1500);
+						// La línea con su equipo se cae y vuelve sola: solo si tarda se dice que ninguno contesta.
+						away ||= Date.now();
+						if (Date.now() - away > 4000) this.standing = 'machineless';
+						await sleep(500);
 						continue;
 					}
+					away = 0;
 					this.#machine = machine.id;
 					this.machine = machine.name;
 					this.local = machine.here;
 					this.#profile ??= await this.#profiled(kit);
-					const found = (await this.#told(kit, machine.id, { does: 'look' })) as { browser?: string | null; hands?: string | null } | null;
+					const found = (await within(this.#told(kit, machine.id, { does: 'look' }), PATIENCE.look)) as { browser?: string | null; hands?: string | null } | null;
 					if (!mine()) return;
 					if (!found?.browser) {
 						this.standing = 'browserless';
@@ -241,11 +267,15 @@ class Browsing {
 					}
 					this.browser = found.browser;
 					this.#order = found.hands ?? undefined;
-					if (this.standing !== 'opening') this.standing = 'opening';
-					this.#take(await this.#tell({ does: 'open', here: machine.here }));
+					// Quien lo intenta otra vez tras un fallo deja a la vista por qué falló, hasta que abra: sin esto, la
+					// página salta de «abriendo» al fallo y vuelta, cada pocos segundos.
+					if (this.standing !== 'opening' && this.standing !== 'wrong') this.standing = 'opening';
+					this.#take(await within(this.#tell({ does: 'open', here: machine.here }), PATIENCE.open));
 					this.#seen = 0;
 					if (!mine()) return;
+					failed = 0;
 					this.trouble = '';
+					this.stalled = false;
 					this.standing = 'open';
 					// El navegador de un bot es suyo: lo usa mientras su persona no tome el control. Se le deja, y se le dice cómo.
 					if (this.owned && !this.allowed && !this.#let) {
@@ -254,8 +284,10 @@ class Browsing {
 					}
 					void this.#retaught();
 				}
-				const said = await this.#tell({ does: 'frame', seen: this.#seen });
+				const said = await within(this.#tell({ does: 'frame', seen: this.#seen }), PATIENCE.frame);
 				if (!mine()) return;
+				failed = 0;
+				if (this.stalled) this.stalled = false;
 				if (said.closed) {
 					// Se cerró solo, o con su programa: se vuelve a abrir, con sus sesiones.
 					this.standing = 'opening';
@@ -265,9 +297,22 @@ class Browsing {
 				await sleep(said.image ? 25 : 110);
 			} catch (wrong) {
 				if (!mine()) return;
+				failed++;
+				// Uno que estaba abierto y deja de contestar un momento (su equipo perdió la línea, o el motor se puso al
+				// día): se sigue viendo lo último mientras se insiste, y solo si no vuelve se dice que falló.
+				if (this.standing === 'open') {
+					if (!this.stalled) since = Date.now();
+					if (Date.now() - since < GRACE) {
+						this.stalled = true;
+						await sleep(Math.min(500 * failed, 2500));
+						continue;
+					}
+					failed = 1;
+				}
+				this.stalled = false;
 				this.trouble = words(wrong);
 				this.standing = 'wrong';
-				await sleep(2500);
+				await sleep(AGAIN[Math.min(failed, AGAIN.length) - 1]);
 			}
 		}
 	}

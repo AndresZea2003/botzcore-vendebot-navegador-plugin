@@ -2,7 +2,7 @@
 //! sus sesiones (su perfil). La persona lo ve por las imágenes que él mismo da de su pestaña (`frame`) y lo maneja
 //! con lo que hace sobre ellas (`input`); lo que pide a la red pasa antes por la guarda (guard.rs).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -19,6 +20,8 @@ use crate::guard::{self, Guard};
 /// El tamaño de lo que se ve, en puntos: el de las imágenes y el de lo que la persona señala sobre ellas.
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 800;
+/// Cuántas líneas se guardan de lo último que el navegador escribe de sí mismo.
+const SAID: usize = 40;
 /// Cuántas pestañas a la vez: la que se abre de más se cierra.
 const MOST_TABS: usize = 8;
 /// Cuánto después de la última imagen pedida se sigue teniendo a alguien por mirando.
@@ -55,6 +58,175 @@ pub fn found() -> Option<Found> {
         }
     }
     places.into_iter().find(|(_, path)| path.is_file()).map(|(name, path)| Found { name, path })
+}
+
+/// Arranca un navegador con esa carpeta, y espera a que diga por dónde se le habla. Donde no llega a abrirse, por qué.
+async fn start(found: &Found, folder: &Path, sound: bool) -> Result<(Child, String), String> {
+    // Donde el navegador escribe por dónde se le habla, una vez abierto.
+    let port = folder.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port);
+    let mut command = Command::new(&found.path);
+    command
+        // Sin ventana, un video no arranca al pulsarlo si no se le deja empezar por sí solo: se queda en cero, o falla.
+        .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--lang=es", "--disable-features=Translate,MediaRouter"])
+        // Lo que suena, suena en esta máquina: callado, mientras quien lo mira no diga otra cosa (`sound`).
+        .args(if sound { None } else { Some("--mute-audio") })
+        .arg(format!("--window-size={WIDTH},{HEIGHT}"))
+        .arg(format!("--user-data-dir={}", folder.display()))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // sin ventana de consola
+    // En Linux nada ata lo que un programa arranca a su vida (en Windows lo hace su trabajo, lib.rs `bound`): se le pide
+    // al sistema que cierre el navegador si este programa muere de golpe, que es como el motor lo para. Sin esto queda
+    // suelto, con la carpeta tomada, y el siguiente que se abre con ella no abre nada.
+    #[cfg(target_os = "linux")]
+    // SAFETY: entre el fork y el exec solo se hace una llamada del sistema, que no reserva memoria ni toma cerrojos.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|wrong| format!("No se pudo abrir {}: {wrong}", found.name))?;
+    // Lo último que el navegador escribe de sí mismo: si no llega a abrirse, ahí dice por qué. Se le lee hasta que
+    // se cierra, para que nunca se quede esperando a que alguien lo lea.
+    let said: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    if let Some(stderr) = child.stderr.take() {
+        let said = said.clone();
+        tokio::spawn(async move {
+            let mut from = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while matches!(from.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+                let text = String::from_utf8_lossy(&line).trim().to_owned();
+                line.clear();
+                if text.is_empty() {
+                    continue;
+                }
+                let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+                if said.len() == SAID {
+                    said.pop_front();
+                }
+                said.push_back(text);
+            }
+        });
+    }
+    let began = Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&port) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                return Ok((child, format!("ws://127.0.0.1:{port}{path}")));
+            }
+        }
+        let ended = matches!(child.try_wait(), Ok(Some(_)));
+        if ended || began.elapsed() > Duration::from_secs(25) {
+            let _ = child.start_kill();
+            // Lo que escribió al cerrarse puede estar todavía de camino.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let said: Vec<String> = said.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
+            // Entero, a lo que escribe el motor de esta máquina; a la persona, lo que se entiende de ello.
+            eprintln!("navegador: {} no llegó a abrirse ({}), con la carpeta {}", found.name, if ended { "se cerró solo" } else { "no respondió" }, folder.display());
+            for line in &said {
+                eprintln!("navegador: {}: {line}", found.name);
+            }
+            return Err(unopened(found.name, &said, folder));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Suelta la carpeta de un navegador que otro tiene tomada, y dice si había algo que soltar. Quien la tiene lo deja
+/// escrito en ella, en un enlace que dice «equipo-proceso»: si es un navegador de este equipo abierto con esta carpeta
+/// (el que quedó suelto de un programa que murió de golpe), se cierra; si ya no existe, o es de otro equipo del que se
+/// trajo la carpeta, solo se quita la marca. Un navegador que encuentra su carpeta tomada no abre nada: le pasa el
+/// encargo al que la tiene, y se cierra al instante.
+#[cfg(unix)]
+async fn free(folder: &Path) -> bool {
+    let Ok(held) = std::fs::read_link(folder.join("SingletonLock")) else { return false };
+    let pid = held.to_string_lossy().rsplit('-').next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1);
+    if let Some(pid) = pid
+        && holds(pid, folder).await
+    {
+        eprintln!("navegador: un navegador de antes (proceso {pid}) tenía tomada la carpeta {}, y se cierra", folder.display());
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+        // Hasta que se va de verdad: su carpeta no se suelta antes.
+        for _ in 0..40 {
+            if !holds(pid, folder).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+    true
+}
+
+/// En Windows no queda ninguno suelto: mueren con este programa (lib.rs, `bound`).
+#[cfg(not(unix))]
+async fn free(_folder: &Path) -> bool {
+    false
+}
+
+/// Si ese proceso es un navegador abierto con esa carpeta: su número pudo pasar a ser de otro programa, que no se toca.
+#[cfg(unix)]
+async fn holds(pid: u32, folder: &Path) -> bool {
+    let wanted = format!("--user-data-dir={}", folder.display());
+    // En Linux, lo que el sistema dice de cada proceso; donde no lo dice así (macOS), se le pregunta a `ps`.
+    let args = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).replace('\0', " "),
+        Err(_) if Path::new("/proc/self/cmdline").exists() => return false,
+        Err(_) => match Command::new("ps").args(["-o", "args=", "-p", &pid.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).output().await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(_) => return false,
+        },
+    };
+    args.contains(&wanted)
+}
+
+/// Por qué un navegador no llegó a abrirse, según lo último que escribió de sí mismo (`said`): lo que se sabe leer,
+/// dicho para su persona; lo demás, tal como él lo dijo.
+fn unopened(name: &str, said: &[String], folder: &Path) -> String {
+    let has = |text: &str| said.iter().any(|line| line.contains(text));
+    let why = if has("Running as root without --no-sandbox") {
+        "no arranca con el usuario root. El motor de botzcore tiene que estar instalado con un usuario normal de este equipo.".to_owned()
+    } else if has("No usable sandbox") {
+        "este equipo no le deja aislar sus páginas. En Ubuntu se arregla instalando Google Chrome con su paquete oficial (.deb).".to_owned()
+    } else if let Some(line) = said.iter().find(|line| line.contains("error while loading shared libraries")) {
+        let missing = line.split("shared libraries:").nth(1).and_then(|rest| rest.split(':').next()).map(str::trim).unwrap_or_default();
+        format!("le falta una pieza del sistema ({missing}). Se arregla instalando Google Chrome con su paquete oficial.")
+    } else if has("profile appears to be in use") || (said.is_empty() && in_use(folder)) {
+        "su carpeta la tiene abierta otro navegador en este equipo, o se trajo de otro equipo sin cerrarlo antes.".to_owned()
+    } else if has("Missing X server") || has("Unable to open X display") {
+        "es demasiado antiguo para abrirse sin pantalla. Hay que ponerlo al día.".to_owned()
+    } else {
+        // Sin lo que cada línea trae delante (`[123:456:0101/…:ERROR:archivo.cc(12)]`), y no más de lo que cabe leer.
+        let last = said.iter().rev().find(|line| line.contains("FATAL") || line.contains("ERROR")).or(said.last());
+        match last {
+            Some(line) => line.rsplit("] ").next().unwrap_or(line).chars().take(240).collect(),
+            None => return format!("{name} no llegó a abrirse, y no dijo por qué."),
+        }
+    };
+    format!("{name} no llegó a abrirse: {why}")
+}
+
+/// Si la carpeta de un navegador dice estar abierta por otro: él deja ahí un enlace con el equipo y el proceso que la
+/// tiene, y el que llega después se cierra sin abrir nada.
+#[cfg(unix)]
+fn in_use(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder.join("SingletonLock")).is_ok()
+}
+
+/// En Windows, lo que deja es un archivo que nadie más puede abrir mientras él lo tiene.
+#[cfg(not(unix))]
+fn in_use(folder: &Path) -> bool {
+    let lock = folder.join("lockfile");
+    lock.exists() && std::fs::OpenOptions::new().write(true).open(lock).is_err()
 }
 
 struct Tab {
@@ -137,38 +309,17 @@ impl Browser {
     pub async fn launch(folder: PathBuf, guard: Arc<Guard>, sound: bool) -> Result<Arc<Self>, String> {
         let found = found().ok_or("En esta máquina no hay Chrome ni Edge: instala uno para usar el navegador.")?;
         std::fs::create_dir_all(&folder).map_err(|_| "No se pudo crear la carpeta del navegador.")?;
-        // Donde el navegador escribe por dónde se le habla, una vez abierto.
-        let port = folder.join("DevToolsActivePort");
-        let _ = std::fs::remove_file(&port);
-        let mut command = Command::new(&found.path);
-        command
-            // Sin ventana, un video no arranca al pulsarlo si no se le deja empezar por sí solo: se queda en cero, o falla.
-            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--lang=es", "--disable-features=Translate,MediaRouter"])
-            // Lo que suena, suena en esta máquina: callado, mientras quien lo mira no diga otra cosa (`sound`).
-            .args(if sound { None } else { Some("--mute-audio") })
-            .arg(format!("--window-size={WIDTH},{HEIGHT}"))
-            .arg(format!("--user-data-dir={}", folder.display()))
-            .arg("about:blank")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // sin ventana de consola
-        let mut child = command.spawn().map_err(|wrong| format!("No se pudo abrir {}: {wrong}", found.name))?;
-        let began = Instant::now();
-        let at = loop {
-            if let Ok(text) = std::fs::read_to_string(&port) {
-                let mut lines = text.lines();
-                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
-                    break format!("ws://127.0.0.1:{port}{path}");
+        // Si su carpeta quedó tomada por uno de antes, se suelta primero: el que arranca con ella tomada no abre nada.
+        free(&folder).await;
+        let (child, at) = match start(&found, &folder, sound).await {
+            Ok(started) => started,
+            // Pudo tomarla otro entre tanto: se suelta, y una vez más. Sin nada que soltar, es lo que dijo.
+            Err(wrong) => {
+                if !free(&folder).await {
+                    return Err(wrong);
                 }
+                start(&found, &folder, sound).await?
             }
-            if matches!(child.try_wait(), Ok(Some(_))) || began.elapsed() > Duration::from_secs(25) {
-                let _ = child.start_kill();
-                return Err(format!("{} no llegó a abrirse.", found.name));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         };
         let (cdp, events) = Cdp::connect(&at).await.map_err(|wrong| format!("No se pudo hablar con {}: {wrong}", found.name))?;
         let version = cdp.send(None, "Browser.getVersion", json!({})).await?;
@@ -230,6 +381,11 @@ impl Browser {
             self.heard(event);
         }
         self.gone.store(true, Ordering::Relaxed);
+        // Sin por dónde hablarle no sirve de nada, aunque siga ahí: se cierra ya, que con su carpeta tomada no se abre otro.
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(mut child) = child {
+            let _ = child.kill().await;
+        }
     }
 
     /// Cada poco: deja de pedir imágenes si nadie mira, guarda sus sesiones, y lo cierra si nadie lo usa.
