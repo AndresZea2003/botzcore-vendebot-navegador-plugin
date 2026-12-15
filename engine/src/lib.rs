@@ -19,6 +19,13 @@
 //!   wa.read {profile, chat, most} abre ese chat y da sus últimos mensajes
 //!   wa.send {profile, chat, text} escribe eso en ese chat y lo manda (`dry`: lo escribe y lo borra, sin mandarlo);
 //!                                 con `image`, manda esa foto de la web, con el texto de pie
+//!   ms.state / ig.state / mp.state {profile} abre la bandeja al arrancar y da `loading`, `login`, `ready` o `away`
+//!   ms.chats / ig.chats / mp.chats {profile} los chats que se ven en la lista, con sus mensajes sin leer
+//!   ms.read / ig.read / mp.read {profile, chat, most?} abre ese chat y da sus últimos mensajes
+//!   ms.send / ig.send / mp.send {profile, chat, text?, image?, photo?, dry?} prueba el envío y borra lo preparado;
+//!                                 el plugin pide la aprobación o comprueba el permiso automático antes de pasar `dry: false`
+//!   mp.publish {profile, listing: {title, price, description, category?, condition?, photos}, dry?}
+//!                                 rellena el formulario y devuelve `published` y `filled`; solo pulsa Publicar con `dry: false`
 //!   hold {profile, on}            su persona toma el control, o se lo devuelve a su bot
 //!   hands.seen {profiles, since}  cuáles de esos se puso a usar su bot desde entonces
 //!   hands {profile, on}           deja, o deja de dejar, que su bot lo maneje (hands.rs)
@@ -26,6 +33,7 @@
 //! Lo que no se pudo se contesta como `{wrong: "…"}`, en palabras para la persona.
 
 mod browser;
+mod canal;
 mod cdp;
 mod fotos;
 mod guard;
@@ -58,7 +66,7 @@ struct App {
     sounds: std::sync::Mutex<HashMap<String, bool>>,
     /// Qué bots se pusieron a usar el suyo, para que Vendebot se lo enseñe a su persona (`hands.seen`).
     acts: std::sync::Mutex<Acts>,
-    /// Lo que se hace en la página de un canal (WhatsApp Web), de una cosa en una.
+    /// Lo que se hace en la página de un canal, de una cosa en una.
     channel: Mutex<()>,
 }
 
@@ -211,6 +219,14 @@ impl App {
                 },
                 _ => return Err("Eso no se le pide a WhatsApp.".into()),
             });
+        }
+        if let Some((prefix, action)) = does.split_once('.')
+            && let Some(canal) = canal::Canal::named(prefix)
+        {
+            let order = canal.order(action, said)?;
+            let _one = self.channel.lock().await;
+            let browser = self.opened(profile).await?;
+            return canal.run(&browser, &self.folder, profile, order).await;
         }
         // Cerrado: quien lo mira lo sabe, y lo vuelve a abrir si quiere.
         let Some(browser) = self.there(profile).await else { return Ok(json!({ "closed": true })) };

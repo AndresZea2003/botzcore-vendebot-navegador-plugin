@@ -851,7 +851,24 @@ impl Browser {
     /// Corre algo dentro de la página que se ve, y da lo que resulte.
     /// Corre algo en la página que se ve, y da lo que dé.
     pub async fn evaluated(&self, expression: &str) -> Result<Value, String> {
-        let session = self.touched().ok_or("El navegador no tiene pestañas.")?;
+        self.evaluate(self.touched(), expression).await
+    }
+
+    /// Una orden que empezó en esta pestaña no debe seguir en otra si la persona cambia de página.
+    pub async fn evaluated_in(&self, tab: &str, expression: &str) -> Result<Value, String> {
+        let session = {
+            let mut state = self.state();
+            if state.active.as_deref() != Some(tab) {
+                return Err("La pestaña cambió. Vuelve a la página del canal y revisa lo que quedó allí.".into());
+            }
+            state.touched = Instant::now();
+            state.active_session()
+        };
+        self.evaluate(session, expression).await
+    }
+
+    async fn evaluate(&self, session: Option<String>, expression: &str) -> Result<Value, String> {
+        let session = session.ok_or("El navegador no tiene pestañas.")?;
         // Lo que tarda (pide cosas a su sitio) se espera: hasta lo que el navegador tarda en contestar.
         let mut answered = self.cdp.send(Some(&session), "Runtime.evaluate", json!({ "expression": expression, "returnByValue": true, "awaitPromise": true })).await?;
         if !answered["exceptionDetails"].is_null() {
