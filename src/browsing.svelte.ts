@@ -36,7 +36,7 @@ export type Found = {
 };
 
 /** Lo que el programa dice de un navegador abierto. */
-type Said = { tabs?: Tab[]; note?: string | null; n?: number; image?: string; closed?: boolean; wrong?: string; allowed?: boolean; hand?: boolean; sound?: boolean; held?: boolean };
+type Said = { tabs?: Tab[]; tabsKey?: string; note?: string | null; n?: number; image?: string; closed?: boolean; wrong?: string; allowed?: boolean; hand?: boolean; sound?: boolean; held?: boolean };
 
 /**
  * Cómo está: abriéndose; a la vista; sin máquina que conteste; sin Chrome ni Edge en ella; o algo falló, dicho en
@@ -154,7 +154,12 @@ class Browsing {
 	/** Si ya se le dejó el navegador a este bot en esta visita, o se intentó. */
 	#let = false;
 	#seen = 0;
+	/** Qué lista de pestañas se está viendo: vacía, se la pide entera. */
+	#tabsSeen = '';
+	#frameSoonUntil = 0;
+	#wakeFrame: (() => void) | undefined;
 	#acted: Acted[] = [];
+	#inputTimer: ReturnType<typeof setTimeout> | undefined;
 	#sending = false;
 
 	/**
@@ -183,6 +188,10 @@ class Browsing {
 		}
 		// Lo que se ve al volver es lo último que se vio: la primera imagen que llegue lo pone al día.
 		this.#seen = 0;
+		this.#tabsSeen = '';
+		this.#frameSoonUntil = 0;
+		this.#wakeFrame?.();
+		this.#discardInput();
 		this.#kit = kit;
 		this.#bot = bot;
 		this.owned = bot !== undefined;
@@ -201,7 +210,8 @@ class Browsing {
 			// Solo si sigue siendo este el que se mira: quien llegó después no se para.
 			if (this.#turn !== turn) return;
 			this.#turn++;
-			this.#acted = [];
+			this.#wakeFrame?.();
+			this.#discardInput();
 		};
 	}
 
@@ -245,6 +255,7 @@ class Browsing {
 		let away = 0;
 		/** Estaba abierto y se cerró en su máquina: se abre de nuevo sin dejar de enseñar lo último que se vio. */
 		let reopen = false;
+		let quiet = false;
 		while (mine()) {
 			// Sin nadie delante no se pide nada: el navegador deja de dar imágenes por sí solo.
 			if (document.hidden) {
@@ -270,17 +281,20 @@ class Browsing {
 					this.#machine = machine.id;
 					this.machine = machine.name;
 					this.local = machine.here;
-					this.#profile ??= await this.#profiled(kit);
+					const profile = this.#profile ?? await this.#profiled(kit);
+					if (!mine()) return;
+					this.#profile = profile;
 					// Quien lo intenta otra vez tras un fallo deja a la vista por qué falló, hasta que abra: sin esto, la
 					// página salta de «abriendo» al fallo y vuelta, cada pocos segundos. Y el que se abre de nuevo sigue
 					// enseñando lo último que se vio.
 					if (!reopen && this.standing !== 'opening' && this.standing !== 'wrong') this.standing = 'opening';
-					// Las dos cosas a la vez, que cada una es un viaje hasta su máquina: qué navegador hay, y abrirlo. El que
-					// se abre de nuevo vuelve a la página en que estaba.
+					// Se piden juntas. «look» sale primero porque el motor de botzcore las atiende en orden y abrir puede tardar.
+					// El que se abre de nuevo vuelve a la página en que estaba.
 					const back = reopen ? this.tabs.find((tab) => tab.active)?.url : undefined;
-					const opened = this.#tell({ does: 'open', here: machine.here, ...(back && /^https?:/.test(back) && { url: back }) });
+					const looked = within(this.#told(kit, machine.id, { does: 'look' }), PATIENCE.look);
+					const opened = within(this.#tell({ does: 'open', here: machine.here, ...(back && /^https?:/.test(back) && { url: back }) }), PATIENCE.open);
 					opened.catch(() => undefined);
-					const found = (await within(this.#told(kit, machine.id, { does: 'look' }), PATIENCE.look)) as { browser?: string | null; hands?: string | null } | null;
+					const found = (await looked) as { browser?: string | null; hands?: string | null } | null;
 					if (!mine()) return;
 					if (!found?.browser) {
 						reopen = false;
@@ -291,9 +305,11 @@ class Browsing {
 					}
 					this.browser = found.browser;
 					this.#order = found.hands ?? undefined;
-					this.#take(await within(opened, PATIENCE.open));
-					this.#seen = 0;
+					const said = await opened;
 					if (!mine()) return;
+					this.#take(said);
+					this.#seen = 0;
+					quiet = false;
 					failed = 0;
 					reopen = false;
 					this.trouble = '';
@@ -306,7 +322,9 @@ class Browsing {
 					}
 					void this.#retaught();
 				}
-				const said = await within(this.#tell({ does: 'frame', seen: this.#seen }), PATIENCE.frame);
+				const asked = performance.now();
+				// Solo el puente directo deja pasar un clic mientras «frame» espera en el programa.
+				const said = await within(this.#tell({ does: 'frame', seen: this.#seen, tabsSeen: this.#tabsSeen, ...(bridge && { waitMs: 250 }) }), PATIENCE.frame);
 				if (!mine()) return;
 				failed = 0;
 				if (this.stalled && !said.closed) this.stalled = false;
@@ -319,7 +337,15 @@ class Browsing {
 					continue;
 				}
 				this.#take(said);
-				await sleep(said.image ? 25 : 110);
+				const now = performance.now();
+				const elapsed = now - asked;
+				// El viaje ya cuenta cuando hay movimiento. En reposo la pausa queda aquí, para que la persona pueda cortarla.
+				let pause = quiet ? 250 : 110;
+				if (said.image) pause = 25 - elapsed;
+				else if (now < this.#frameSoonUntil) pause = 50 - elapsed;
+				else if (bridge && said.tabsKey !== undefined) pause = 110 - elapsed;
+				quiet = !said.image;
+				if (pause > 0) await this.#pauseFrame(pause);
 			} catch (wrong) {
 				if (!mine()) return;
 				failed++;
@@ -343,8 +369,26 @@ class Browsing {
 		}
 	}
 
+	#pauseFrame(ms: number) {
+		return new Promise<void>((done) => {
+			const wake = () => {
+				clearTimeout(later);
+				this.#wakeFrame = undefined;
+				done();
+			};
+			const later = setTimeout(wake, ms);
+			this.#wakeFrame = wake;
+		});
+	}
+
+	#frameSoon() {
+		this.#frameSoonUntil = performance.now() + 500;
+		this.#wakeFrame?.();
+	}
+
 	#take(said: Said) {
 		if (said.tabs) {
+			this.#tabsSeen = said.tabsKey ?? '';
 			// Solo si cambió algo: se pregunta muchas veces por segundo.
 			const now = JSON.stringify(said.tabs);
 			if (now !== JSON.stringify(this.tabs)) this.tabs = said.tabs;
@@ -363,10 +407,14 @@ class Browsing {
 
 	/** Le pide algo que cambia cómo está, y toma lo que conteste. Lo que no se pudo queda dicho en `note`. */
 	async #ask(said: object) {
+		const turn = this.#turn;
 		try {
-			this.#take(await this.#tell(said));
+			const asked = this.#tell(said);
+			this.#frameSoon();
+			const answered = await asked;
+			if (this.#turn === turn) this.#take(answered);
 		} catch (wrong) {
-			this.note = words(wrong);
+			if (this.#turn === turn) this.note = words(wrong);
 		}
 	}
 
@@ -412,15 +460,16 @@ class Browsing {
 		if (!this.owned || this.held === on || this.standing !== 'open') return;
 		this.held = on;
 		this.#held = Date.now();
-		if (!on) this.#acted = [];
+		if (!on) this.#discardInput();
 		void this.#tell({ does: 'hold', on }).catch(() => undefined);
 	}
 
 	/** Que se oiga o no lo que suena en él. El navegador se abre de nuevo para eso, en la página en que estaba. */
 	async hear(on: boolean) {
+		const turn = this.#turn;
 		await this.#ask({ does: 'sound', on });
 		// Otro navegador: sus imágenes vuelven a contarse desde el principio.
-		this.#seen = 0;
+		if (this.#turn === turn) this.#seen = 0;
 	}
 
 	/** Va a lo que la persona escribió: una dirección, o algo que buscar. */
@@ -435,25 +484,54 @@ class Browsing {
 		// En el de un bot, solo con el control en la mano: mirar no le mueve nada al bot.
 		if (this.standing !== 'open' || (this.owned && !this.held)) return;
 		const last = this.#acted.at(-1);
-		if (acted.t === 'move' && last?.t === 'move') this.#acted[this.#acted.length - 1] = acted;
-		else if (acted.t === 'wheel' && last?.t === 'wheel') this.#acted[this.#acted.length - 1] = { ...acted, dx: last.dx + acted.dx, dy: last.dy + acted.dy };
-		else this.#acted.push(acted);
+		if (acted.t === 'move' && last?.t === 'move' && last.buttons === acted.buttons && last.mods === acted.mods) {
+			this.#acted[this.#acted.length - 1] = acted;
+		} else if (acted.t === 'wheel' && last?.t === 'wheel' && last.x === acted.x && last.y === acted.y && last.mods === acted.mods) {
+			const dx = last.dx + acted.dx;
+			const dy = last.dy + acted.dy;
+			// Un giro al revés se nota; uno que rebasa el tope del programa perdería parte del desplazamiento.
+			if (last.dx * acted.dx >= 0 && last.dy * acted.dy >= 0 && Math.abs(dx) <= 3000 && Math.abs(dy) <= 3000) this.#acted[this.#acted.length - 1] = { ...acted, dx, dy };
+			else this.#acted.push(acted);
+		} else {
+			this.#acted.push(acted);
+		}
+		if (this.#sending) return;
+		// Solo se pueden juntar unos milisegundos al mover el puntero sin pulsar. Lo demás sale ya, en orden.
+		if (acted.t === 'move' && !acted.buttons) {
+			this.#inputTimer ??= setTimeout(() => {
+				this.#inputTimer = undefined;
+				void this.#send();
+			}, 12);
+			return;
+		}
+		clearTimeout(this.#inputTimer);
+		this.#inputTimer = undefined;
 		void this.#send();
+	}
+
+	#discardInput() {
+		clearTimeout(this.#inputTimer);
+		this.#inputTimer = undefined;
+		this.#acted = [];
 	}
 
 	async #send() {
 		if (this.#sending) return;
+		const turn = this.#turn;
 		this.#sending = true;
 		try {
-			while (this.#acted.length) {
+			while (this.#turn === turn && this.#acted.length) {
 				const events = this.#acted.splice(0, 60);
-				await this.#tell({ does: 'input', events });
+				const sent = this.#tell({ does: 'input', events, brief: true });
+				this.#frameSoon();
+				await sent;
 			}
 		} catch {
 			// Lo que no llegó se pierde: lo que se ve dirá qué pasó.
-			this.#acted = [];
+			if (this.#turn === turn) this.#discardInput();
 		} finally {
 			this.#sending = false;
+			if (this.#acted.length) void this.#send();
 		}
 	}
 

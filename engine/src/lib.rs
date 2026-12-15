@@ -4,8 +4,9 @@
 //!
 //!   look                          qué navegador hay en esta máquina
 //!   open {profile, url?}          abre el navegador de ese perfil, o lo da si ya lo está
-//!   frame {profile, seen}         cómo está, y la imagen de lo que se ve si hay una posterior a `seen`
-//!   input {profile, events}       ratón, rueda, teclas y texto, sobre lo que se ve
+//!   frame {profile, seen, waitMs?, tabsSeen?} imagen posterior a `seen`; espera hasta `waitMs` (máx. 400 ms) y
+//!                                 omite las pestañas si `tabsSeen` coincide con el `tabsKey` que devuelve
+//!   input {profile, events, brief?} ratón, rueda, teclas y texto, sobre lo que se ve; `brief` pide solo confirmación
 //!   go {profile, url}             va a una dirección, o la busca
 //!   nav {profile, action}         back, forward, reload, stop
 //!   tab {profile, action, tab}    new, select, close
@@ -217,11 +218,16 @@ impl App {
         match does {
             "hold" => browser.hold(said["on"] == true),
             "frame" => {
-                let mut said = browser.frame(said["seen"].as_u64().unwrap_or(0)).await;
-                said["allowed"] = json!(self.lets(profile));
-                return Ok(said);
+                let mut frame = browser.frame(said["seen"].as_u64().unwrap_or(0), said["tabsSeen"].as_str(), said["waitMs"].as_u64().unwrap_or(0)).await;
+                frame["allowed"] = json!(self.lets(profile));
+                return Ok(frame);
             }
-            "input" => browser.input(said["events"].as_array().map_or(&[], Vec::as_slice)),
+            "input" => {
+                browser.input(said["events"].as_array().map_or(&[], Vec::as_slice));
+                if said["brief"] == true {
+                    return Ok(json!({}));
+                }
+            }
             "go" => browser.goto(said["url"].as_str().unwrap_or_default()).await?,
             "nav" => browser.nav(said["action"].as_str().unwrap_or_default()).await?,
             "tab" => browser.tab(said["action"].as_str().unwrap_or_default(), said["tab"].as_str().unwrap_or_default()).await?,
@@ -410,7 +416,12 @@ async fn run() {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(Told { id, said }) = serde_json::from_str::<Told>(&line) else { continue };
-        let answer = move |answered: Value| json!({ "id": id, "said": answered }).to_string();
+        let answer = move |answered: Value| {
+            // Se mueve la respuesta al sobre: un fotograma puede llevar cientos de miles de letras.
+            let mut reply = json!({ "id": id });
+            reply["said"] = answered;
+            reply.to_string()
+        };
         // Lo que la persona hace con el ratón y las teclas, en el orden en que llega; lo demás, cada cosa a su paso.
         if said["does"] == "input" {
             let _ = out.send(answer(app.answered(&said).await));

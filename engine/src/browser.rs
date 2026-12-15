@@ -3,6 +3,7 @@
 //! con lo que hace sobre ellas (`input`); lo que pide a la red pasa antes por la guarda (guard.rs).
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cdp::{Cdp, Event};
@@ -257,6 +259,7 @@ fn in_use(folder: &Path) -> bool {
     lock.exists() && std::fs::OpenOptions::new().write(true).open(lock).is_err()
 }
 
+#[derive(Hash)]
 struct Tab {
     /// Cómo la conoce el navegador, y la sesión por la que se le habla.
     id: String,
@@ -294,6 +297,44 @@ impl State {
     fn active_session(&self) -> Option<String> {
         self.active.as_deref().and_then(|tab| self.session(tab))
     }
+
+    fn visible_frame(&self) -> Option<&(u64, String)> {
+        self.frame.as_ref().filter(|_| self.cast == self.active)
+    }
+
+    fn said_tabs(&self) -> Value {
+        Value::Array(self.tabs.iter().map(|tab| json!({ "id": tab.id, "url": tab.url, "title": tab.title, "loading": tab.loading, "active": self.active.as_deref() == Some(&tab.id) })).collect())
+    }
+
+    fn tabs_key(&self) -> String {
+        // Lo puede devolver cualquiera que esté mirando, sin que el programa lleve una cuenta por persona.
+        let mut hash = DefaultHasher::new();
+        (&self.tabs, &self.active).hash(&mut hash);
+        format!("{:016x}", hash.finish())
+    }
+
+    fn frame_ready(&self, seen: Option<u64>, tabs_seen: Option<&str>) -> bool {
+        self.visible_frame().is_some_and(|(n, _)| seen.is_none_or(|seen| *n > seen))
+            || tabs_seen.is_some_and(|key| key != self.tabs_key())
+    }
+
+    fn add_frame(&self, said: &mut Value, seen: u64, tabs_seen: Option<&str>) {
+        let key = tabs_seen.map(|_| self.tabs_key());
+        if tabs_seen.is_none() || key.as_deref() != tabs_seen {
+            said["tabs"] = self.said_tabs();
+        }
+        if let Some(key) = key {
+            said["tabsKey"] = Value::String(key);
+        }
+        if let Some((n, image)) = self.visible_frame() {
+            if tabs_seen.is_none() || *n > seen {
+                said["n"] = json!(n);
+            }
+            if *n > seen {
+                said["image"] = json!(image);
+            }
+        }
+    }
 }
 
 pub struct Browser {
@@ -301,6 +342,8 @@ pub struct Browser {
     state: Mutex<State>,
     /// De uno en uno: cambiar qué pestaña da imágenes.
     casting: tokio::sync::Mutex<()>,
+    /// Despierta a quienes esperan una imagen o un cambio de pestañas, sin tener que preguntar cada poco.
+    frames: Notify,
     child: Mutex<Option<Child>>,
     /// Como quién se presenta a las páginas: el navegador que es, y no «sin ventana», que muchas rechazan.
     agent: Value,
@@ -376,6 +419,7 @@ impl Browser {
             cdp,
             state: Mutex::new(State { tabs: Vec::new(), active: None, cast: None, frame: None, n: 0, touched: Instant::now(), watched: None, note: None, hand: None, sessions: HashMap::new() }),
             casting: tokio::sync::Mutex::new(()),
+            frames: Notify::new(),
             child: Mutex::new(Some(child)),
             agent,
             watched,
@@ -409,6 +453,7 @@ impl Browser {
             self.heard(event);
         }
         self.gone.store(true, Ordering::Relaxed);
+        self.frames.notify_waiters();
         // Sin por dónde hablarle no sirve de nada, aunque siga ahí: se cierra ya, que con su carpeta tomada no se abre otro.
         let child = self.child.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(mut child) = child {
@@ -463,6 +508,7 @@ impl Browser {
                         self.cdp.fire(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}));
                         return;
                     }
+                    self.frames.notify_waiters();
                 }
                 let this = self.clone();
                 tokio::spawn(async move {
@@ -485,25 +531,35 @@ impl Browser {
                 let info = &params["targetInfo"];
                 let mut state = self.state();
                 if let Some(tab) = state.tabs.iter_mut().find(|one| info["targetId"] == one.id.as_str()) {
-                    tab.url = info["url"].as_str().unwrap_or_default().to_owned();
-                    tab.title = info["title"].as_str().unwrap_or_default().to_owned();
+                    let (url, title) = (info["url"].as_str().unwrap_or_default(), info["title"].as_str().unwrap_or_default());
+                    if (tab.url.as_str(), tab.title.as_str()) != (url, title) {
+                        tab.url = url.to_owned();
+                        tab.title = title.to_owned();
+                        self.frames.notify_waiters();
+                    }
                 }
             }
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
                 let mut state = self.state();
                 // El marco principal de una pestaña se llama como ella.
                 if let Some(tab) = state.tabs.iter_mut().find(|one| Some(&one.session) == session.as_ref() && params["frameId"] == one.id.as_str()) {
-                    tab.loading = method == "Page.frameStartedLoading";
+                    let loading = method == "Page.frameStartedLoading";
+                    if tab.loading != loading {
+                        tab.loading = loading;
+                        self.frames.notify_waiters();
+                    }
                 }
             }
             "Page.screencastFrame" => {
                 self.cdp.fire(session.as_deref(), "Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] }));
                 let mut state = self.state();
-                let casting = state.cast.as_deref().and_then(|tab| state.session(tab));
-                if casting.is_some() && casting == session {
-                    if let Value::String(image) = &params["data"] {
+                let mut params = params;
+                let casting = state.cast.as_deref().and_then(|tab| state.tabs.iter().find(|one| one.id == tab));
+                if casting.is_some_and(|tab| Some(&tab.session) == session.as_ref()) {
+                    if let Value::String(image) = params["data"].take() {
                         state.n += 1;
-                        state.frame = Some((state.n, image.clone()));
+                        state.frame = Some((state.n, image));
+                        self.frames.notify_waiters();
                     }
                 }
             }
@@ -546,6 +602,7 @@ impl Browser {
             }
             state.tabs.is_empty()
         };
+        self.frames.notify_waiters();
         if self.gone() {
             return;
         }
@@ -654,6 +711,7 @@ impl Browser {
             let new = wanted.as_deref().and_then(|tab| state.session(tab));
             state.cast = wanted;
             state.frame = None;
+            self.frames.notify_waiters();
             (old, new)
         };
         if let Some(old) = old {
@@ -668,49 +726,70 @@ impl Browser {
     /// Cómo está: sus pestañas, y lo último que no se dejó abrir.
     pub fn said(&self) -> Value {
         let state = self.state();
-        let tabs: Vec<Value> = state.tabs.iter().map(|tab| json!({ "id": tab.id, "url": tab.url, "title": tab.title, "loading": tab.loading, "active": state.active.as_deref() == Some(&tab.id) })).collect();
-        json!({ "tabs": tabs, "note": state.note, "sound": self.sounds(), "held": self.held_by(&state), "hand": state.hand.is_some_and(|at| at.elapsed() < Duration::from_secs(8)) })
+        let mut said = self.status(&state);
+        said["tabs"] = state.said_tabs();
+        said
+    }
+
+    fn status(&self, state: &State) -> Value {
+        json!({ "note": state.note, "sound": self.sounds(), "held": self.held_by(state), "hand": state.hand.is_some_and(|at| at.elapsed() < Duration::from_secs(8)) })
+    }
+
+    async fn wait_frame(&self, seen: Option<u64>, tabs_seen: Option<&str>, wait: Duration) {
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            // Se escucha antes de mirar el estado, por si llega una imagen justo entre mirarlo y esperar.
+            let changed = self.frames.notified();
+            if self.gone() || self.state().frame_ready(seen, tabs_seen) {
+                return;
+            }
+            if tokio::time::timeout_at(until, changed).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Cómo está, y la imagen de la pestaña que se ve, si hay una posterior a la que quien pregunta ya tiene.
-    pub async fn frame(&self, seen: u64) -> Value {
-        let (changed, session) = {
+    pub async fn frame(&self, seen: u64, tabs_seen: Option<&str>, wait_ms: u64) -> Value {
+        let changed = {
             let mut state = self.state();
             let now = Instant::now();
             state.watched = Some(now);
             state.touched = now;
-            (state.cast != state.active, state.active_session())
+            state.cast != state.active
         };
         if changed {
             self.recast().await;
         }
-        if self.state().frame.is_none() {
-            // Una página quieta no da imágenes por sí sola: se le saca una.
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if self.state().frame.is_some() {
-                    break;
-                }
-            }
-            let still = self.state().frame.is_none();
-            if let (true, Some(session)) = (still, session) {
-                if let Ok(shot) = self.cdp.send(Some(&session), "Page.captureScreenshot", json!({ "format": "jpeg", "quality": 60, "optimizeForSpeed": true })).await {
+        if self.state().visible_frame().is_none() {
+            // Una página quieta puede no estrenar el screencast: se le saca una imagen al cabo de un momento.
+            self.wait_frame(None, None, Duration::from_millis(400)).await;
+            let session = {
+                let state = self.state();
+                if !self.gone() && state.visible_frame().is_none() { state.active_session() } else { None }
+            };
+            if let Some(session) = session {
+                if let Ok(mut shot) = self.cdp.send(Some(&session), "Page.captureScreenshot", json!({ "format": "jpeg", "quality": 60, "optimizeForSpeed": true })).await {
                     let mut state = self.state();
-                    if let (true, Value::String(image)) = (state.frame.is_none(), &shot["data"]) {
+                    // Si entretanto cambió de pestaña, la captura que llega ya no es de la que se ve.
+                    let current = state.cast == state.active && state.active_session().as_ref() == Some(&session);
+                    if let (true, Value::String(image)) = (current && state.frame.is_none(), shot["data"].take()) {
                         state.n += 1;
-                        state.frame = Some((state.n, image.clone()));
+                        state.frame = Some((state.n, image));
+                        self.frames.notify_waiters();
                     }
                 }
             }
+        } else if wait_ms > 0 {
+            self.wait_frame(Some(seen), tabs_seen, Duration::from_millis(wait_ms.min(400))).await;
         }
-        let mut said = self.said();
+        if self.gone() {
+            return json!({ "closed": true });
+        }
+        // Las pestañas y la imagen salen del mismo estado, aunque la persona cambie de pestaña mientras espera.
         let state = self.state();
-        if let Some((n, image)) = &state.frame {
-            said["n"] = json!(n);
-            if *n > seen {
-                said["image"] = json!(image);
-            }
-        }
+        let mut said = self.status(&state);
+        state.add_frame(&mut said, seen, tabs_seen);
         said
     }
 
@@ -1074,6 +1153,7 @@ impl Browser {
         if self.gone.swap(true, Ordering::Relaxed) {
             return;
         }
+        self.frames.notify_waiters();
         self.keep().await;
         let _ = tokio::time::timeout(Duration::from_secs(3), self.cdp.send(None, "Browser.close", json!({}))).await;
         let child = self.child.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1094,4 +1174,52 @@ pub fn is_profile(name: &str) -> bool {
 /// Dónde vive un perfil.
 pub fn home(folder: &Path, profile: &str) -> PathBuf {
     folder.join("perfiles").join(profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn showing() -> State {
+        let tab = Tab { id: "una".into(), session: "sesion".into(), url: "about:blank".into(), title: String::new(), loading: false };
+        State { active: Some(tab.id.clone()), cast: Some(tab.id.clone()), tabs: vec![tab], frame: Some((5, "imagen".into())), n: 5, touched: Instant::now(), watched: None, note: None, hand: None, sessions: HashMap::new() }
+    }
+
+    #[test]
+    fn frame_keeps_the_old_reply_and_only_omits_fields_when_asked() {
+        let mut state = showing();
+        let mut old = json!({});
+        state.add_frame(&mut old, 5, None);
+        assert_eq!(old["n"], 5);
+        assert_eq!(old["tabs"][0]["id"], "una");
+        assert!(old.get("tabsKey").is_none() && old.get("image").is_none());
+
+        let mut first = json!({});
+        state.add_frame(&mut first, 0, Some(""));
+        assert_eq!(first["image"], "imagen");
+        let key = first["tabsKey"].as_str().unwrap();
+        assert_eq!(first["tabs"], old["tabs"]);
+
+        let mut quiet = json!({});
+        state.add_frame(&mut quiet, 5, Some(key));
+        assert_eq!(quiet, json!({ "tabsKey": key }));
+        state.tabs[0].loading = true;
+        let mut loading = json!({});
+        state.add_frame(&mut loading, 5, Some(key));
+        assert_eq!(loading["tabs"][0]["loading"], true);
+        assert_ne!(loading["tabsKey"], key);
+    }
+
+    #[test]
+    fn a_frame_is_ready_on_new_image_or_tab_changes() {
+        let mut state = showing();
+        let key = state.tabs_key();
+        assert!(state.frame_ready(None, None));
+        assert!(state.frame_ready(Some(4), Some(&key)));
+        assert!(!state.frame_ready(Some(5), Some(&key)));
+        state.active = Some("otra".into());
+        assert!(state.frame_ready(Some(5), Some(&key)));
+        // Mientras se cambia la emisión, la imagen anterior ya no cuenta como primera de la nueva pestaña.
+        assert!(!state.frame_ready(None, None));
+    }
 }
